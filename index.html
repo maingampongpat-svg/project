@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Counter - Single File</title>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;700&display=swap" rel="stylesheet">
+    
+    <style>
+        body { font-family: 'Sarabun', sans-serif; background-color: #f0f2f5; margin: 0; padding: 20px; }
+        .main-container { max-width: 1100px; margin: 0 auto; }
+        .header-card { text-align: center; background: #2c3e50; color: white; padding: 20px; border-radius: 12px; margin-bottom: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.1); }
+        .total-count { font-size: 4rem; font-weight: bold; color: #42b983; line-height: 1; }
+        .controls { display: flex; justify-content: center; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; }
+        .btn { padding: 10px 20px; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; color: white; font-weight: bold; transition: 0.2s; }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .btn-primary { background-color: #3498db; }
+        .btn-danger { background-color: #e74c3c; }
+        .btn-warning { background-color: #f39c12; }
+        .btn-info { background-color: #9b59b6; }
+        .btn-secondary { background-color: #7f8c8d; }
+        .btn-success { background-color: #27ae60; }
+        
+        .content-wrapper { display: flex; flex-wrap: wrap; gap: 20px; justify-content: center; }
+        .video-container { border: 4px solid #333; border-radius: 8px; overflow: hidden; background: #000; position: relative; width: 640px; height: 480px; }
+        canvas { width: 100%; height: 100%; }
+        .log-container { flex: 1; min-width: 300px; background: white; border-radius: 8px; padding: 15px; max-height: 480px; display: flex; flex-direction: column; box-shadow: 0 2px 4px rgba(0,0,0,0.05); }
+        .table-responsive { overflow-y: auto; flex: 1; border: 1px solid #eee; margin-top: 10px; }
+        table { width: 100%; border-collapse: collapse; font-size: 14px; }
+        th, td { padding: 12px; text-align: left; border-bottom: 1px solid #eee; }
+        th { background-color: #f8f9fa; position: sticky; top: 0; }
+        .badge-in { color: #27ae60; font-weight: bold; }
+        .badge-out { color: #e67e22; font-weight: bold; }
+    </style>
+</head>
+<body>
+
+<div id="app" class="main-container">
+    <div class="header-card">
+        <h1>ระบบนับคน AI Counter</h1>
+        <div class="total-count">{{ totalCount }}</div>
+        <p>คน (ตรวจจับจากไหล่)</p>
+    </div>
+
+    <div class="controls">
+        <button @click="toggleCamera" :class="['btn', isCameraOn ? 'btn-danger' : 'btn-primary']">
+            {{ isCameraOn ? '🛑 ปิดกล้อง' : '📷 เปิดกล้อง' }}
+        </button>
+        <button @click="togglePause" class="btn btn-warning" :disabled="!isCameraOn">
+            {{ isPaused ? '▶ เริ่มนับต่อ' : '⏸ พักการนับ' }}
+        </button>
+        <button @click="toggleDirection" class="btn btn-info">⇄ สลับทิศ ({{ countDirection }})</button>
+        <button @click="resetData" class="btn btn-secondary">↺ รีเซ็ต</button>
+        <button @click="exportCSV" class="btn btn-success">⬇ Export CSV</button>
+    </div>
+
+    <div class="content-wrapper">
+        <div class="video-container">
+            <video ref="videoRef" autoplay playsinline style="display: none;"></video>
+            <canvas ref="canvasRef" width="640" height="480"></canvas>
+        </div>
+
+        <div class="log-container">
+            <h3>บันทึกการเข้า-ออก</h3>
+            <div class="table-responsive">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>คนที่</th>
+                            <th>เวลา</th>
+                            <th>ทิศทาง</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr v-for="log in logs" :key="log.id">
+                            <td>{{ log.id }}</td>
+                            <td>{{ log.time }}</td>
+                            <td>
+                                <span :class="log.direction.includes('ขวา') ? 'badge-in' : 'badge-out'">
+                                    {{ log.direction }}
+                                </span>
+                            </td>
+                        </tr>
+                        <tr v-if="logs.length === 0">
+                            <td colspan="3" style="text-align: center; color: #888;">ยังไม่มีข้อมูล</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+    const { createApp, ref, computed, onMounted, onUnmounted } = Vue;
+
+    createApp({
+        setup() {
+            const videoRef = ref(null);
+            const canvasRef = ref(null);
+            const logs = ref([]);
+            const countDirection = ref('L->R');
+            const linePosition = 0.5;
+            const isCameraOn = ref(false);
+            const isPaused = ref(false);
+
+            let stage = null;
+            let pose = null;
+            let lastCountTime = 0;
+            let animationFrameId = null;
+
+            const totalCount = computed(() => logs.value.length);
+
+            const getCurrentDateTime = () => {
+                return new Date().toLocaleString('th-TH', { dateStyle: 'medium', timeStyle: 'medium' });
+            };
+
+            const toggleDirection = () => {
+                countDirection.value = countDirection.value === 'L->R' ? 'R->L' : 'L->R';
+                stage = null;
+            };
+
+            const resetData = () => {
+                if (confirm('ลบข้อมูลทั้งหมด?')) { logs.value = []; stage = null; }
+            };
+
+            const exportCSV = () => {
+                if (logs.value.length === 0) return alert("ไม่มีข้อมูล");
+                const headers = "ลำดับ,วัน-เวลา,ทิศทาง\n";
+                const rows = logs.value.map(log => `${log.id},"${log.time}",${log.direction}`).join("\n");
+                const blob = new Blob(["\uFEFF" + headers + rows], { type: "text/csv;charset=utf-8;" });
+                const link = document.createElement("a");
+                link.href = URL.createObjectURL(blob);
+                link.download = `visitor_count.csv`;
+                link.click();
+            };
+
+            const stopCamera = () => {
+                if (videoRef.value && videoRef.value.srcObject) {
+                    videoRef.value.srcObject.getTracks().forEach(t => t.stop());
+                    videoRef.value.srcObject = null;
+                }
+                isCameraOn.value = false;
+                const ctx = canvasRef.value.getContext('2d');
+                ctx.fillStyle = "#333";
+                ctx.fillRect(0, 0, 640, 480);
+                ctx.fillStyle = "#fff";
+                ctx.fillText("กล้องปิดอยู่", 280, 240);
+            };
+
+            const startCamera = async () => {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+                    videoRef.value.srcObject = stream;
+                    isCameraOn.value = true;
+                    predictLoop();
+                } catch (err) { alert("เข้าถึงกล้องไม่ได้"); }
+            };
+
+            const toggleCamera = () => isCameraOn.value ? stopCamera() : startCamera();
+            const togglePause = () => isPaused.value = !isPaused.value;
+
+            const predictLoop = async () => {
+                if (!isCameraOn.value) return;
+                if (!isPaused.value && videoRef.value.readyState >= 2) {
+                    await pose.send({ image: videoRef.value });
+                }
+                animationFrameId = requestAnimationFrame(predictLoop);
+            };
+
+            const onResults = (results) => {
+                if (!canvasRef.value) return;
+                const canvasCtx = canvasRef.value.getContext('2d');
+                canvasCtx.save();
+                canvasCtx.clearRect(0, 0, 640, 480);
+                canvasCtx.translate(640, 0);
+                canvasCtx.scale(-1, 1);
+                canvasCtx.drawImage(results.image, 0, 0, 640, 480);
+
+                if (results.poseLandmarks) {
+                    const landmarks = results.poseLandmarks;
+                    const midX = (landmarks[11].x + landmarks[12].x) / 2;
+                    const now = Date.now();
+
+                    if (now - lastCountTime > 1500) {
+                        if (countDirection.value === 'R->L') {
+                            if (midX < linePosition) stage = 'waiting_left';
+                            else if (midX > linePosition && stage === 'waiting_left') {
+                                logs.value.unshift({ id: logs.value.length + 1, time: getCurrentDateTime(), direction: 'ซ้าย ➡ ขวา' });
+                                stage = null; lastCountTime = now;
+                            }
+                        } else {
+                            if (midX > linePosition) stage = 'waiting_right';
+                            else if (midX < linePosition && stage === 'waiting_right') {
+                                logs.value.unshift({ id: logs.value.length + 1, time: getCurrentDateTime(), direction: 'ขวา ➡ ซ้าย' });
+                                stage = null; lastCountTime = now;
+                            }
+                        }
+                    }
+                    drawConnectors(canvasCtx, landmarks, POSE_CONNECTIONS, { color: '#00FF00', lineWidth: 2 });
+                    drawLandmarks(canvasCtx, landmarks, { color: '#FF0000', lineWidth: 1, radius: 2 });
+                }
+                canvasCtx.restore();
+                
+                // Draw Line
+                canvasCtx.strokeStyle = stage ? '#FFFF00' : '#00FF00';
+                canvasCtx.lineWidth = 3;
+                canvasCtx.beginPath();
+                canvasCtx.moveTo(320, 0); canvasCtx.lineTo(320, 480);
+                canvasCtx.stroke();
+            };
+
+            onMounted(() => {
+                pose = new Pose({ locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}` });
+                pose.setOptions({ modelComplexity: 1, minDetectionConfidence: 0.5 });
+                pose.onResults(onResults);
+                startCamera();
+            });
+
+            return { videoRef, canvasRef, logs, totalCount, isCameraOn, isPaused, countDirection, toggleCamera, togglePause, toggleDirection, resetData, exportCSV };
+        }
+    }).mount('#app');
+</script>
+</body>
+</html>
